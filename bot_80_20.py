@@ -184,37 +184,53 @@ def scan_setups(tickers: list) -> list[Setup]:
 def calculate_position_size(trading: TradingClient, entry_price: float, stop_price: float) -> int:
     account = trading.get_account()
     equity = float(account.equity)
+    buying_power = float(account.buying_power)
     risk_amount = equity * RISK_PER_TRADE
     risk_per_share = abs(entry_price - stop_price)
     if risk_per_share <= 0:
         return 0
-    return max(1, int(risk_amount / risk_per_share))
+    qty_by_risk = int(risk_amount / risk_per_share)
+    # Cap at 20% of buying power per trade
+    max_by_bp = int((buying_power * 0.20) / entry_price)
+    # Cap at 10% of equity per position
+    max_by_equity = int((equity * 0.10) / entry_price)
+    qty = max(1, min(qty_by_risk, max_by_bp, max_by_equity))
+    log.info(f"  Position size: {qty} shares (risk={qty_by_risk}, bp_cap={max_by_bp}, eq_cap={max_by_equity})")
+    return qty
 
 
 # ── Order management ──────────────────────────────────────────────────────────
 
 def place_entry_order(trading: TradingClient, ticker: str, entry_price: float, qty: int) -> Optional[str]:
-    log.info(f"ENTRY ORDER: BUY {qty} {ticker} @ {entry_price:.2f}")
-    order = trading.submit_order(
-        StopOrderRequest(
-            symbol=ticker, qty=qty, side=OrderSide.BUY,
-            time_in_force=TimeInForce.DAY, stop_price=round(entry_price, 2),
+    log.info(f"ENTRY ORDER: BUY {qty} {ticker} @ {entry_price:.2f} (total: ${entry_price * qty:,.2f})")
+    try:
+        order = trading.submit_order(
+            StopOrderRequest(
+                symbol=ticker, qty=qty, side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY, stop_price=round(entry_price, 2),
+            )
         )
-    )
-    log.info(f"  Order submitted: {order.id}")
-    return str(order.id)
+        log.info(f"  Order submitted: {order.id}")
+        return str(order.id)
+    except Exception as e:
+        log.error(f"  Order FAILED for {ticker}: {e}")
+        return None
 
 
 def place_stop_loss(trading: TradingClient, ticker: str, stop_price: float, qty: int) -> Optional[str]:
     log.info(f"STOP LOSS: SELL {qty} {ticker} @ {stop_price:.2f}")
-    order = trading.submit_order(
-        StopOrderRequest(
-            symbol=ticker, qty=qty, side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY, stop_price=round(stop_price, 2),
+    try:
+        order = trading.submit_order(
+            StopOrderRequest(
+                symbol=ticker, qty=qty, side=OrderSide.SELL,
+                time_in_force=TimeInForce.DAY, stop_price=round(stop_price, 2),
+            )
         )
-    )
-    log.info(f"  Stop submitted: {order.id}")
-    return str(order.id)
+        log.info(f"  Stop submitted: {order.id}")
+        return str(order.id)
+    except Exception as e:
+        log.error(f"  Stop order FAILED for {ticker}: {e}")
+        return None
 
 
 def update_stop_loss(trading: TradingClient, trade: ActiveTrade, new_stop: float):
@@ -311,6 +327,8 @@ def run_trading_day(trading, data):
                 if qty <= 0:
                     continue
                 entry_id = place_entry_order(trading, ticker, setup.entry_level, qty)
+                if entry_id is None:
+                    continue
                 active_trades[ticker] = ActiveTrade(
                     ticker=ticker, entry_order_id=entry_id, stop_order_id=None,
                     entry_price=setup.entry_level, stop_price=stop_price,
